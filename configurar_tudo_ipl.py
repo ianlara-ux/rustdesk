@@ -10,6 +10,7 @@ KEY_SERVIDOR = "+DOW7iq7wtk+jckkBJbQJ6CqasRmoRD3TJZV0IoZEv4="
 
 ARQUIVO_CONFIG = Path("libs/hbb_common/src/config.rs")
 ARQUIVO_WORKFLOW = Path(".github/workflows/flutter-build.yml")
+PASTA_FLUTTER_LIB = Path("flutter/lib")
 
 JOBS_DESATIVAR = {
     "generate-sbom",
@@ -34,9 +35,9 @@ def aplicar_config_rs():
 
     c = ARQUIVO_CONFIG.read_text(encoding="utf-8")
 
-    # 1. Servidor de ID padrão (RENDEZVOUS_SERVERS)
+    # 1. Servidor padrão oculto (RENDEZVOUS_SERVERS)
     c, n1 = re.subn(
-        r'pub const RENDEZVOUS_SERVERS: &\[&str\] = &\[".*?"\];',
+        r'pub const RENDEZVOUS_SERVERS: &\[&str\] = &\[[^\]]*\];',
         f'pub const RENDEZVOUS_SERVERS: &[&str] = &["{SERVIDOR_ID_RELAY}"];',
         c,
         count=1,
@@ -45,9 +46,9 @@ def aplicar_config_rs():
         print("[ERRO] Não encontrou RENDEZVOUS_SERVERS no config.rs")
         sys.exit(1)
 
-    # 2. Key padrão (RS_PUB_KEY)
+    # 2. Key padrão oculta (RS_PUB_KEY)
     c, n2 = re.subn(
-        r'pub const RS_PUB_KEY: &str = ".*?";',
+        r'pub const RS_PUB_KEY: &str = "[^"]*";',
         f'pub const RS_PUB_KEY: &str = "{KEY_SERVIDOR}";',
         c,
         count=1,
@@ -58,7 +59,7 @@ def aplicar_config_rs():
 
     # 3. Senha permanente fixa (get_preset_password_storage_and_salt)
     padrao_senha = re.compile(
-        r'(?P<ind>[ \t]*)pub\s+fn\s+get_preset_password_storage_and_salt\s*\(\s*\)\s*->\s*\(String,\s*String\)\s*\{.*?\}',
+        r'(?P<ind>[ \t]*)pub\s+fn\s+get_preset_password_storage_and_salt\s*\(\s*\)\s*->\s*\(String,\s*String\)\s*\{[^}]*\}',
         re.DOTALL,
     )
     m_senha = padrao_senha.search(c)
@@ -79,48 +80,68 @@ def aplicar_config_rs():
     )
     c = padrao_senha.sub(lambda _: novo_senha, c, count=1)
 
-    # 4. Remover botão e função de alterar senha permanente
+    # 4. Bloquear alteração de senha permanente no backend
     padrao_disable = re.compile(
-        r'(?P<ind>[ \t]*)pub\s+fn\s+is_disable_change_permanent_password\s*\(\s*\)\s*->\s*bool\s*\{.*?\}',
+        r'(?P<ind>[ \t]*)pub\s+fn\s+is_disable_change_permanent_password\s*\(\s*\)\s*->\s*bool\s*\{[^}]*\}',
         re.DOTALL,
     )
-    m_dis = padrao_disable.search(c)
-    if not m_dis:
-        print("[ERRO] Não encontrou is_disable_change_permanent_password no config.rs")
-        sys.exit(1)
-    ind_d = m_dis.group("ind")
-    novo_disable = (
-        f'{ind_d}pub fn is_disable_change_permanent_password() -> bool {{\n'
-        f'{ind_d}    true\n'
-        f'{ind_d}}}'
-    )
-    c = padrao_disable.sub(lambda _: novo_disable, c, count=1)
+    if padrao_disable.search(c):
+        c = padrao_disable.sub(
+            lambda m: (
+                f'{m.group("ind")}pub fn is_disable_change_permanent_password() -> bool {{\n'
+                f'{m.group("ind")}    /* IPL_LOCK_PASS */ true\n'
+                f'{m.group("ind")}}}'
+            ),
+            c,
+            count=1,
+        )
 
-    # 5. Forçar "Utilizar senha permanente", Servidor ID, Servidor Relay e Key em get_option
+    # 5. Forçar "Utilizar senha permanente" em TODAS as funções get_option do config.rs
     padrao_opt = re.compile(
-        r'(?P<ind>[ \t]*)pub\s+fn\s+get_option\s*\(\s*k:\s*&str\s*\)\s*->\s*String\s*\{.*?(?P<tail>get_or\(\s*&OVERWRITE_SETTINGS,)',
-        re.DOTALL,
+        r'(?P<ind>[ \t]*)pub\s+fn\s+get_option\s*\(\s*k:\s*&str\s*\)\s*->\s*String\s*\{',
+        re.MULTILINE,
     )
-    m_opt = padrao_opt.search(c)
-    if not m_opt:
-        print("[ERRO] Não encontrou Config::get_option no config.rs")
-        sys.exit(1)
-    ind_o = m_opt.group("ind")
-    tail = m_opt.group("tail")
-    novo_opt = (
-        f'{ind_o}pub fn get_option(k: &str) -> String {{\n'
-        f'{ind_o}    match k {{\n'
-        f'{ind_o}        "verification-method" => return "use-permanent-password".to_owned(),\n'
-        f'{ind_o}        "custom-rendezvous-server" => return "{SERVIDOR_ID_RELAY}".to_owned(),\n'
-        f'{ind_o}        "relay-server" => return "{SERVIDOR_ID_RELAY}".to_owned(),\n'
-        f'{ind_o}        "key" => return "{KEY_SERVIDOR}".to_owned(),\n'
-        f'{ind_o}        _ => {{}}\n'
-        f'{ind_o}    }}\n'
-        f'{ind_o}    {tail}'
-    )
-    c = padrao_opt.sub(lambda _: novo_opt, c, count=1)
+    if "/* IPL_VERIFICATION_METHOD */" not in c:
+        c, n_opt = padrao_opt.subn(
+            lambda m: (
+                f'{m.group(0)}\n'
+                f'{m.group("ind")}    /* IPL_VERIFICATION_METHOD */\n'
+                f'{m.group("ind")}    if k == "verification-method" {{\n'
+                f'{m.group("ind")}        return "use-permanent-password".to_owned();\n'
+                f'{m.group("ind")}    }}'
+            ),
+            c,
+        )
+        if n_opt == 0:
+            print("[ERRO] Não encontrou pub fn get_option no config.rs")
+            sys.exit(1)
 
     ARQUIVO_CONFIG.write_text(c, encoding="utf-8")
+
+
+def ocultar_botao_senha_flutter():
+    """Oculta o botão 'Set permanent password' na tela de Segurança do Flutter."""
+    arquivo_desktop = Path("flutter/lib/desktop/pages/desktop_setting_page.dart")
+    if not arquivo_desktop.exists():
+        print(f"[AVISO] {arquivo_desktop} não encontrado.")
+        return False
+
+    txt = arquivo_desktop.read_text(encoding="utf-8")
+    if "/* IPL_HIDE_PERM_BTN */" in txt:
+        return True
+
+    novo_txt, n = re.subn(
+        r"if\s*\(\s*usePassword\s*&&\s*!isChangePermanentPasswordDisabled\(\)\s*\)",
+        "if (false /* IPL_HIDE_PERM_BTN */)",
+        txt,
+        count=1,
+    )
+    if n > 0:
+        arquivo_desktop.write_text(novo_txt, encoding="utf-8")
+        print(f"[INFO] Botão ocultado em: {arquivo_desktop}")
+        return True
+
+    return False
 
 
 def aplicar_workflow_apenas_windows():
@@ -132,7 +153,6 @@ def aplicar_workflow_apenas_windows():
     usa_crlf = "\r\n" in conteudo
     texto = conteudo.replace("\r\n", "\n")
 
-    # 1. Desativa todos os outros sistemas (mantém apenas Windows Flutter)
     linhas = texto.splitlines()
     novas = []
     em_jobs = False
@@ -163,7 +183,6 @@ def aplicar_workflow_apenas_windows():
 
     texto = "\n".join(novas) + "\n"
 
-    # 2. Garante que o build do Windows rode este script após o Checkout
     passo_ipl = (
         "      - name: Aplicar configuracoes IPL\n"
         "        run: python configurar_tudo_ipl.py --apenas-config\n"
@@ -188,16 +207,16 @@ def aplicar_workflow_apenas_windows():
     ARQUIVO_WORKFLOW.write_text(texto, encoding="utf-8")
 
 
-def verificar_tudo(apenas_config=False):
+def verificar_tudo(apenas_config=False, botao_ocultado=False):
     print("\n================ VERIFICAÇÃO FINAL ================")
     c = ARQUIVO_CONFIG.read_text(encoding="utf-8")
     checks = [
         ("Senha permanente = ipL130713", f'storage = "{SENHA_PERMANENTE}".to_owned();' in c),
-        ("Somente senha permanente", '"verification-method" => return "use-permanent-password".to_owned(),' in c),
-        ("Botão/troca de senha bloqueado", "pub fn is_disable_change_permanent_password() -> bool {\n        true\n    }" in c),
-        ("Servidor de ID configurado", f'RENDEZVOUS_SERVERS: &[&str] = &["{SERVIDOR_ID_RELAY}"];' in c and f'"custom-rendezvous-server" => return "{SERVIDOR_ID_RELAY}".to_owned(),' in c),
-        ("Servidor Relay configurado", f'"relay-server" => return "{SERVIDOR_ID_RELAY}".to_owned(),' in c),
-        ("Key configurada", f'RS_PUB_KEY: &str = "{KEY_SERVIDOR}";' in c and f'"key" => return "{KEY_SERVIDOR}".to_owned(),' in c),
+        ("Somente senha permanente (get_option)", "/* IPL_VERIFICATION_METHOD */" in c),
+        ("Troca de senha travada no backend", "/* IPL_LOCK_PASS */ true" in c),
+        ("Botão ocultado na interface Flutter", botao_ocultado),
+        ("Servidor padrão oculto (RENDEZVOUS_SERVERS)", f'RENDEZVOUS_SERVERS: &[&str] = &["{SERVIDOR_ID_RELAY}"];' in c),
+        ("Key padrão oculta (RS_PUB_KEY)", f'RS_PUB_KEY: &str = "{KEY_SERVIDOR}";' in c),
     ]
 
     if not apenas_config:
@@ -221,6 +240,7 @@ def verificar_tudo(apenas_config=False):
 if __name__ == "__main__":
     apenas_config = "--apenas-config" in sys.argv
     aplicar_config_rs()
+    botao_ok = ocultar_botao_senha_flutter()
     if not apenas_config:
         aplicar_workflow_apenas_windows()
-    verificar_tudo(apenas_config=apenas_config)
+    verificar_tudo(apenas_config=apenas_config, botao_ocultado=botao_ok)
